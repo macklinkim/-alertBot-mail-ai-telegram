@@ -1,0 +1,288 @@
+/****************************************************
+ * Google Apps Script (Code.gs)
+ * Gmail error check + AI severity classification + Slack alert
+ ****************************************************/
+
+const CONFIG = {
+  GMAIL_QUERY: 'subject:("error" OR "exception" OR "fail") newer_than:2d -label:LOG_PROCESSED',
+  PROCESSED_LABEL: 'LOG_PROCESSED',
+  MAX_THREADS: 50, //읽어들일 메일 스레드 갯수
+  TIMEZONE: 'Asia/Seoul',
+
+  // AI 호출 실패 시 사용할 백업 룰
+  FALLBACK_RULES: {
+    critical: [/fatal/i, /panic/i, /outofmemory/i, /db\s*down/i, /connection refused/i, /503|504/i],
+    warning: [/error/i, /exception/i, /timeout/i, /failed/i, /retry/i, /warn(ing)?/i]
+  },
+  AI_MODEL_DEFAULT: 'gemini-2.5-flash-lite',
+  AI_BASE_URL_DEFAULT: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  AI_MAX_BODY_CHARS: 5000,
+  AI_MIN_BODY_LEN: 30,
+  AI_DELAY_MS: 1200,       // 호출 간 최소 텀
+  AI_MAX_RETRIES: 3,       // 429/5xx 재시도 횟수
+  AI_RETRY_BASE_MS: 1500,  // 1.5s, 3s, 6s ...
+  AI_TRIGGER_REGEX: /(fatal|panic|error|exception|timeout|failed|503|504|db|connection|down|oom)/i,
+  ATTACK_TRIGGER_REGEX: /(sql\s*injection|xss|csrf|rce|command\s*injection|brute\s*force|ddos|scan|port\s*scan|credential\s*stuffing|unauthorized|침입|공격|해킹|비정상\s*접근|무차별\s*대입|봇\s*공격)/i
+};
+let __lastAiCallAt = 0;
+function runDailyErrorCheck() {
+  const label = getOrCreateLabel_(CONFIG.PROCESSED_LABEL);
+  const threads = GmailApp.search(CONFIG.GMAIL_QUERY, 0, CONFIG.MAX_THREADS);
+
+  let sentCount = 0;
+
+  threads.forEach(thread => {
+    const messages = thread.getMessages();
+    const msg = messages[messages.length - 1];
+
+    const subject = msg.getSubject() || '';
+    const bodyRaw = (msg.getPlainBody() || '').slice(0, 8000);
+    const from = msg.getFrom() || '';
+    const date = msg.getDate();
+
+    // AI 분석용: IP는 유지(밴 판단 필요), 이메일/숫자만 마스킹
+    const bodyForAI = redactSensitive_(bodyRaw);
+
+    let decision;
+    try {
+      decision = classifyWithAI_(subject, bodyForAI);
+    } catch (e) {
+      decision = classifyByRuleFallback_(subject, bodyForAI);
+      decision.summary = `[AI 실패로 fallback] ${decision.summary}`;
+    }
+
+    // 공격 + critical 인 경우만 Telegram 전송
+    const shouldNotify = decision.severity === 'critical' && decision.attack_detected === true;
+
+    if (shouldNotify) {
+      postToTelegram_({
+        severity: decision.severity,
+        subject,
+        from,
+        date,
+        summary: decision.summary,
+        cause: decision.cause,
+        action: decision.action,
+        confidence: decision.confidence,
+        attack_detected: decision.attack_detected,
+        attack_type: decision.attack_type,
+        ip_ban_required: decision.ip_ban_required,
+        ip_list: decision.ip_list || [],
+        ip_ban_reason: decision.ip_ban_reason,
+        bodyPreview: bodyForAI.slice(0, 400),
+        gmailLink: thread.getPermalink()
+      });
+      sentCount++;
+    }
+
+    thread.addLabel(label);
+  });
+
+  Logger.log(`Processed=${threads.length}, AlertSent=${sentCount}`);
+}
+
+/**
+ * AI 판정
+ * Script Properties 필요:
+ * - AI_API_KEY
+ * - AI_MODEL (예: gpt-4o-mini)
+ * - AI_BASE_URL (옵션, 기본: https://api.openai.com/v1)
+ */
+function classifyWithAI_(subject, body) {
+  const text = `${subject || ''}\n${body || ''}`.trim();
+  const IPV4_REGEX = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+
+  if (!text || text.length < CONFIG.AI_MIN_BODY_LEN) {
+    return {
+      severity: 'info',
+      summary: '[AI 생략] 본문이 너무 짧음',
+      cause: '분석 대상 텍스트 부족',
+      action: '원문 확인',
+      confidence: 0.4,
+      attack_detected: false,
+      attack_type: 'none',
+      ip_ban_required: false,
+      ip_list: [],
+      ip_ban_reason: '판단 근거 부족'
+    };
+  }
+  if (!CONFIG.AI_TRIGGER_REGEX.test(text) && !CONFIG.ATTACK_TRIGGER_REGEX.test(text)) {
+    return {
+      severity: 'info',
+      summary: '[AI 생략] 장애/공격 키워드 없음',
+      cause: '저위험 패턴',
+      action: '주기적 모니터링',
+      confidence: 0.6,
+      attack_detected: false,
+      attack_type: 'none',
+      ip_ban_required: false,
+      ip_list: [],
+      ip_ban_reason: '저위험 패턴'
+    };
+  }
+
+  const props = PropertiesService.getScriptProperties();
+  const apiKey = (props.getProperty('AI_API_KEY') || '').trim();
+  const model = (props.getProperty('AI_MODEL') || CONFIG.AI_MODEL_DEFAULT).trim();
+  const baseUrl = (props.getProperty('AI_BASE_URL') || CONFIG.AI_BASE_URL_DEFAULT).trim();
+  if (!apiKey) throw new Error('AI_API_KEY is not set.');
+
+  const systemPrompt =
+    'You are an SRE security triage assistant. ' +
+    'Classify severity strictly as critical, warning, or info. ' +
+    'If clear attack evidence exists, prefer critical. ' +
+    'Return JSON only with keys: severity, summary, cause, action, confidence, attack_detected, attack_type, ip_ban_required, ip_list, ip_ban_reason. ' +
+    'summary/cause/action/ip_ban_reason should be concise Korean. ' +
+    'attack_detected and ip_ban_required are boolean. ' +
+    'attack_type is short lowercase string (e.g. brute_force, ddos, scan, sql_injection, xss, none). ' +
+    'ip_list is an array of suspicious IPv4 strings found in log/mail. ' +
+    'confidence is 0~1 number.';
+
+  const userPrompt = `[메일 제목]\n${subject || ''}\n\n[메일 본문]\n${(body || '').slice(0, CONFIG.AI_MAX_BODY_CHARS)}`;
+
+  const payload = {
+    model,
+    temperature: 0,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt }
+    ]
+  };
+
+  let lastErr = null;
+
+  for (let i = 0; i <= CONFIG.AI_MAX_RETRIES; i++) {
+    const now = Date.now();
+    const wait = CONFIG.AI_DELAY_MS - (now - __lastAiCallAt);
+    if (wait > 0) Utilities.sleep(wait);
+    if (i > 0) Utilities.sleep(CONFIG.AI_RETRY_BASE_MS * Math.pow(2, i - 1));
+
+    const res = UrlFetchApp.fetch(`${baseUrl}/chat/completions`, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true
+    });
+    __lastAiCallAt = Date.now();
+
+    const code = res.getResponseCode();
+    const textRes = res.getContentText();
+
+    if (code >= 200 && code < 300) {
+      const raw = JSON.parse(textRes);
+      let content = raw.choices?.[0]?.message?.content || '{}';
+      content = content.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '');
+
+      const decision = JSON.parse(content);
+      const sev = String(decision.severity || '').toLowerCase();
+      const ipList = Array.isArray(decision.ip_list) ? decision.ip_list : [];
+      const textIps = Array.from(new Set((text.match(IPV4_REGEX) || [])));
+      const mergedIps = Array.from(new Set([...ipList, ...textIps]));
+
+      const attackDetected = Boolean(decision.attack_detected) || CONFIG.ATTACK_TRIGGER_REGEX.test(text);
+      const ipBanRequired = (decision.ip_ban_required === true) || (attackDetected && mergedIps.length > 0);
+
+      return {
+        severity: ['critical', 'warning', 'info'].includes(sev) ? sev : (attackDetected ? 'critical' : 'info'),
+        summary: decision.summary || (attackDetected ? '보안 공격 의심 이벤트 감지' : '요약 없음'),
+        cause: decision.cause || (attackDetected ? '비정상 접근/요청 패턴' : '원인 불명'),
+        action: decision.action || (ipBanRequired ? '해당 IP 차단 및 WAF/방화벽 룰 점검' : '추가 점검 필요'),
+        confidence: Number.isFinite(Number(decision.confidence)) ? Number(decision.confidence) : 0.5,
+        attack_detected: attackDetected,
+        attack_type: String(decision.attack_type || (attackDetected ? 'suspicious_activity' : 'none')).toLowerCase(),
+        ip_ban_required: ipBanRequired,
+        ip_list: mergedIps,
+        ip_ban_reason: decision.ip_ban_reason || (ipBanRequired ? '공격 징후 + 공격 IP 식별' : '공격 IP 특정 불가')
+      };
+    }
+
+    if (code === 429 || code >= 500) {
+      lastErr = new Error(`AI API retryable error: ${code} ${textRes.slice(0, 300)}`);
+      continue;
+    }
+
+    throw new Error(`AI API failed: ${code} ${textRes.slice(0, 500)}`);
+  }
+
+  throw lastErr || new Error('AI API failed after retries');
+}
+
+function classifyByRuleFallback_(subject, body) {
+  const text = `${subject}\n${body}`;
+  const ipList = Array.from(new Set((text.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || [])));
+  const attackDetected = CONFIG.ATTACK_TRIGGER_REGEX.test(text);
+
+  let severity = 'info';
+  if (attackDetected || CONFIG.FALLBACK_RULES.critical.some(re => re.test(text))) severity = 'critical';
+  else if (CONFIG.FALLBACK_RULES.warning.some(re => re.test(text))) severity = 'warning';
+
+  return {
+    severity,
+    summary: '룰 기반 분류 결과',
+    cause: attackDetected ? '공격 의심 키워드 매칭' : '장애 키워드 매칭',
+    action: severity === 'critical' ? '즉시 확인 및 차단 검토' : '업무시간 내 확인',
+    confidence: 0.6,
+    attack_detected: attackDetected,
+    attack_type: attackDetected ? 'keyword_detected' : 'none',
+    ip_ban_required: attackDetected && ipList.length > 0,
+    ip_list: ipList,
+    ip_ban_reason: attackDetected && ipList.length > 0 ? '공격 키워드 + IP 식별' : '공격 IP 특정 불가'
+  };
+}
+
+
+function redactSensitive_(text) {
+  return (text || '')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]')
+    .replace(/\b\d{1,3}(\.\d{1,3}){3}\b/g, '[REDACTED_IP]')
+    .replace(/\b\d{6,}\b/g, '[REDACTED_NUM]');
+}
+
+function getOrCreateLabel_(name) {
+  return GmailApp.getUserLabelByName(name) || GmailApp.createLabel(name);
+}
+
+function createDailyTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'runDailyErrorCheck')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+
+  ScriptApp.newTrigger('runDailyErrorCheck')
+    .timeBased()
+    .everyDays(1)
+    .atHour(9)
+    .nearMinute(20)
+    .inTimezone(CONFIG.TIMEZONE)
+    .create();
+}
+
+function postToTelegram_(data) {
+  const props = PropertiesService.getScriptProperties();
+  const token = props.getProperty('TELEGRAM_BOT_TOKEN');
+  const chatId = props.getProperty('TELEGRAM_CHAT_ID');
+  if (!token || !chatId) throw new Error('TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set.');
+
+  const text =
+`🚨 [CRITICAL ATTACK]
+Subject: ${data.subject || '-'}
+From: ${data.from || '-'}
+Date: ${Utilities.formatDate(data.date, 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss')}
+Summary: ${data.summary || '-'}
+Cause: ${data.cause || '-'}
+Action: ${data.action || '-'}
+Attack: ${data.attack_detected ? 'YES' : 'NO'} (${data.attack_type || 'none'})
+IP Ban Required: ${data.ip_ban_required ? 'YES' : 'NO'}
+IP List: ${(data.ip_list && data.ip_list.length) ? data.ip_list.join(', ') : '-'}
+IP Ban Reason: ${data.ip_ban_reason || '-'}
+Confidence: ${data.confidence ?? '-'}
+Gmail: ${data.gmailLink || '-'}`;
+
+  UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+    muteHttpExceptions: true
+  });
+}
